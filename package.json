@@ -1,0 +1,21 @@
+{
+  "name": "leadpilot",
+  "version": "0.1.0",
+  "description": "",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/run.js",
+    "seed": "node seed.js",
+    "backup": "node backup.js"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "dependencies": {
+    "better-sqlite3": "^13.2.0",
+    "express": "^5.3.0"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
