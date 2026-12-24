@@ -5,6 +5,7 @@ const { html, esc } = U;
 const { page, csrf } = require('../lib/ui');
 const S = require('../lib/session');
 const L = require('../lib/leads');
+const rateLimit = require('../lib/rate-limit');
 const r = express.Router();
 const ip = req => req.ip || 'x';
 
@@ -22,60 +23,60 @@ r.get('/signup', (req, res) => res.send(page('Sign up', html`<div class="card"><
 <label>Email</label><input name="email" type="email" required maxlength="160">
 <label>Password (8+ characters)</label><input name="password" type="password" minlength="8" required>
 <p class="muted">By signing up you agree to our terms and privacy policy.</p><button>Create account</button></form></div>`)));
-r.post('/signup', (req, res) => {
+r.post('/signup', async (req, res) => {
   const fail = m => res.status(400).send(page('Sign up', html`<div class="card"><p>${m}</p><a href="/signup">Back</a></div>`));
-  if (U.limited('signup' + ip(req), 5, 3600e3)) return res.status(429).send('Too many attempts. Try later.');
+  if (await rateLimit.limited('signup' + ip(req), 5, 3600e3)) return res.status(429).send('Too many attempts. Try later.');
   const { business, name, email, password } = req.body;
   if (!business?.trim() || !name?.trim() || !/^\S+@\S+\.\S+$/.test(email || '') || (password || '').length < 8) return fail('Please fill all fields correctly (password 8+ characters).');
-  if (db.prepare('SELECT 1 FROM users WHERE email=?').get(email.toLowerCase())) return fail('This email is already registered.');
-  const plan = db.prepare("SELECT id FROM plans WHERE name='Team'").get() || db.prepare('SELECT id FROM plans ORDER BY id LIMIT 1').get();
-  const tx = db.transaction(() => {
-    const a = db.prepare("INSERT INTO agencies(name,plan_id,status,trial_ends_at,form_key) VALUES(?,?, 'trial', ?, ?)").run(business.trim(), plan?.id, U.addDays(14), U.newToken().slice(0, 22));
-    const u = db.prepare("INSERT INTO users(agency_id,name,email,password_hash,role) VALUES(?,?,?,?,'master_admin')").run(a.lastInsertRowid, name.trim(), email.toLowerCase().trim(), U.hashPassword(password));
-    db.prepare('INSERT INTO audit_logs(actor,agency_id,action) VALUES(?,?,?)').run('system', a.lastInsertRowid, 'signup');
+  if (await db.prepare('SELECT 1 FROM users WHERE email=?').get(email.toLowerCase())) return fail('This email is already registered.');
+  const plan = await db.prepare("SELECT id FROM plans WHERE name='Team'").get() || await db.prepare('SELECT id FROM plans ORDER BY id LIMIT 1').get();
+  const uid = await db.transaction(async tx => {
+    const a = await tx.prepare("INSERT INTO agencies(name,plan_id,status,trial_ends_at,form_key) VALUES(?,?, 'trial', ?, ?)").run(business.trim(), plan?.id, U.addDays(14), U.newToken().slice(0, 22));
+    const u = await tx.prepare("INSERT INTO users(agency_id,name,email,password_hash,role) VALUES(?,?,?,?,'master_admin')").run(a.lastInsertRowid, name.trim(), email.toLowerCase().trim(), U.hashPassword(password));
+    await tx.prepare('INSERT INTO audit_logs(actor,agency_id,action) VALUES(?,?,?)').run('system', a.lastInsertRowid, 'signup');
     return u.lastInsertRowid;
   });
-  const uid = tx(); S.startSession(res, 'member', Number(uid)); res.redirect('/today');
+  await S.startSession(res, 'member', Number(uid)); res.redirect('/today');
 });
 
 // ---------- login / logout ----------
 r.get('/login', (req, res) => res.send(page('Log in', html`<div class="card"><h1>Log in</h1><form method="post">
 <label>Email</label><input name="email" type="email" required><label>Password</label><input name="password" type="password" required>
 <p><button>Log in</button> <a href="/signup">Create account</a></p></form></div>`, { msg: req.query.msg, err: true })));
-r.post('/login', (req, res) => {
+r.post('/login', async (req, res) => {
   const email = String(req.body.email || '').toLowerCase().trim();
-  if (U.limited('login' + ip(req) + email, 10, 900e3)) return res.status(429).send('Too many attempts. Wait 15 minutes.');
-  const u = db.prepare('SELECT * FROM users WHERE email=? AND active=1').get(email);
+  if (await rateLimit.limited('login' + ip(req) + email, 10, 900e3)) return res.status(429).send('Too many attempts. Wait 15 minutes.');
+  const u = await db.prepare('SELECT * FROM users WHERE email=? AND active=1').get(email);
   if (!u || !U.checkPassword(req.body.password || '', u.password_hash)) return res.redirect('/login?msg=' + encodeURIComponent('Wrong email or password'));
-  const a = db.prepare('SELECT status FROM agencies WHERE id=?').get(u.agency_id);
+  const a = await db.prepare('SELECT status FROM agencies WHERE id=?').get(u.agency_id);
   if (a.status === 'suspended') return res.redirect('/login?msg=' + encodeURIComponent('This account is suspended. Contact support.'));
-  S.startSession(res, 'member', u.id); res.redirect('/today');
+  await S.startSession(res, 'member', u.id); res.redirect('/today');
 });
-r.post('/logout', (req, res) => { S.endSession(req, res); res.redirect('/'); });
+r.post('/logout', async (req, res) => { await S.endSession(req, res); res.redirect('/'); });
 
 // ---------- super admin login (password + optional authenticator code) ----------
 r.get('/super/login', (req, res) => res.send(page('Super Admin', html`<div class="card"><h1>Super Admin</h1><form method="post">
 <label>Email</label><input name="email" type="email" required><label>Password</label><input name="password" type="password" required>
 ${process.env.SUPER_TOTP_SECRET ? html`<label>2-step code</label><input name="code" inputmode="numeric" autocomplete="one-time-code">` : ''}
 <p><button>Log in</button></p></form></div>`, { msg: req.query.msg, err: true })));
-r.post('/super/login', (req, res) => {
+r.post('/super/login', async (req, res) => {
   const email = String(req.body.email || '').toLowerCase().trim();
-  if (U.limited('super' + ip(req), 5, 900e3)) return res.status(429).send('Too many attempts. Wait 15 minutes.');
-  const u = db.prepare('SELECT * FROM super_admins WHERE email=?').get(email);
+  if (await rateLimit.limited('super' + ip(req), 5, 900e3)) return res.status(429).send('Too many attempts. Wait 15 minutes.');
+  const u = await db.prepare('SELECT * FROM super_admins WHERE email=?').get(email);
   const bad = () => res.redirect('/super/login?msg=' + encodeURIComponent('Login failed'));
   if (!u || !U.checkPassword(req.body.password || '', u.password_hash)) return bad();
   if (process.env.SUPER_TOTP_SECRET && !U.verifyTotp(process.env.SUPER_TOTP_SECRET, req.body.code || '')) return bad();
-  S.startSession(res, 'super', u.id);
-  db.prepare('INSERT INTO audit_logs(actor,action) VALUES(?,?)').run('super:' + u.email, 'login');
+  await S.startSession(res, 'super', u.id);
+  await db.prepare('INSERT INTO audit_logs(actor,action) VALUES(?,?)').run('super:' + u.email, 'login');
   res.redirect('/super');
 });
 
 // ---------- public enquiry form (per agency) ----------
-function formAgency(key) {
+async function formAgency(key) {
   return db.prepare('SELECT a.*,p.max_leads FROM agencies a LEFT JOIN plans p ON p.id=a.plan_id WHERE a.form_key=? AND a.status!=?').get(key, 'suspended');
 }
-r.get('/f/:key', (req, res) => {
-  const a = formAgency(req.params.key); if (!a) return res.status(404).send('Form not found');
+r.get('/f/:key', async (req, res) => {
+  const a = await formAgency(req.params.key); if (!a) return res.status(404).send('Form not found');
   res.send(page('Enquiry - ' + a.name, html`<div class="card"><h1>${a.name}</h1><p>Tell us what you are looking for and we will call you back.</p><form method="post">
 <label>Your name</label><input name="name" required maxlength="100"><label>Phone</label><input name="phone" inputmode="tel" required>
 <label>Email (optional)</label><input name="email" type="email"><label>Looking for / location</label><input name="location" maxlength="120">
@@ -86,31 +87,31 @@ r.get('/f/:key', (req, res) => {
 <label style="font-weight:400"><input type="checkbox" name="consent" value="1" style="width:auto" required> I agree that ${a.name} may contact me about my enquiry and store my details.</label>
 <p><button>Send enquiry</button></p></form></div>`));
 });
-r.post('/f/:key', (req, res) => {
-  const a = formAgency(req.params.key); if (!a) return res.status(404).send('Form not found');
-  if (U.limited('form' + ip(req), 10, 3600e3)) return res.status(429).send('Too many enquiries from your network. Try later.');
+r.post('/f/:key', async (req, res) => {
+  const a = await formAgency(req.params.key); if (!a) return res.status(404).send('Form not found');
+  if (await rateLimit.limited('form' + ip(req), 10, 3600e3)) return res.status(429).send('Too many enquiries from your network. Try later.');
   const thanks = () => res.send(page('Thank you', html`<div class="card"><h1>Thank you!</h1><p>${a.name} will contact you soon.</p></div>`));
   if (req.body.website) return thanks();               // honeypot: pretend success
   if (!req.body.consent) return res.status(400).send('Consent is required.');
-  const out = L.createLead(a, { ...req.body, source: 'website', consent_source: 'web form ' + U.nowDb() }, 'form');
+  const out = await L.createLead(a, { ...req.body, source: 'website', consent_source: 'web form ' + U.nowDb() }, 'form');
   if (out.error) return res.status(400).send(page('Check details', html`<div class="card"><p>${out.error}</p><a href="javascript:history.back()">Go back</a></div>`));
   thanks();
 });
 
 // ---------- End User portal (private link) ----------
-function portal(token) {
-  const pl = db.prepare('SELECT * FROM portal_links WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?').get(U.sha256(token), U.nowDb());
+async function portal(token) {
+  const pl = await db.prepare('SELECT * FROM portal_links WHERE token_hash=? AND revoked_at IS NULL AND expires_at>?').get(U.sha256(token), U.nowDb());
   if (!pl) return null;
-  const lead = db.prepare('SELECT * FROM leads WHERE agency_id=? AND id=?').get(pl.agency_id, pl.lead_id);
-  const agency = db.prepare('SELECT * FROM agencies WHERE id=?').get(pl.agency_id);
+  const lead = await db.prepare('SELECT * FROM leads WHERE agency_id=? AND id=?').get(pl.agency_id, pl.lead_id);
+  const agency = await db.prepare('SELECT * FROM agencies WHERE id=?').get(pl.agency_id);
   if (!lead || agency.status === 'suspended') return null;
-  const agent = lead.assigned_to && db.prepare('SELECT name FROM users WHERE agency_id=? AND id=?').get(lead.agency_id, lead.assigned_to);
-  const visits = db.prepare("SELECT visit_at,status FROM site_visits WHERE agency_id=? AND lead_id=? ORDER BY visit_at DESC LIMIT 5").all(lead.agency_id, lead.id);
+  const agent = lead.assigned_to && await db.prepare('SELECT name FROM users WHERE agency_id=? AND id=?').get(lead.agency_id, lead.assigned_to);
+  const visits = await db.prepare("SELECT visit_at,status FROM site_visits WHERE agency_id=? AND lead_id=? ORDER BY visit_at DESC LIMIT 5").all(lead.agency_id, lead.id);
   return { pl, lead, agency, agent, visits };
 }
 r.use('/p/:token', (req, res, next) => { res.setHeader('Referrer-Policy', 'no-referrer'); res.setHeader('Cache-Control', 'no-store'); next(); });
-r.get('/p/:token', (req, res) => {
-  const p = portal(req.params.token);
+r.get('/p/:token', async (req, res) => {
+  const p = await portal(req.params.token);
   if (!p) return res.status(404).send(page('Link expired', html`<div class="card"><h1>This link is not valid</h1><p>It may have expired. Please ask your contact for a new link.</p></div>`));
   const { lead, agency, agent, visits } = p;
   // Only fields the lead may see. Never score, notes, or timeline.
@@ -130,29 +131,29 @@ ${lead.opted_out ? html`<div class="card"><p>You have asked us to stop messages.
 <form method="post" action="/p/${req.params.token}/action" class="inline"><input type="hidden" name="action" value="stop_messages"><button class="alt sm">Stop messages</button></form>
 <form method="post" action="/p/${req.params.token}/action" class="inline"><input type="hidden" name="action" value="delete_request"><button class="red sm">Delete my data</button></form></div>`}`, { msg: req.query.msg }));
 });
-r.post('/p/:token/action', (req, res) => {
-  if (U.limited('portal' + req.params.token.slice(0, 12), 30, 3600e3)) return res.status(429).send('Too many requests.');
-  const p = portal(req.params.token); if (!p) return res.status(404).send('Link not valid');
+r.post('/p/:token/action', async (req, res) => {
+  if (await rateLimit.limited('portal' + req.params.token.slice(0, 12), 30, 3600e3)) return res.status(429).send('Too many requests.');
+  const p = await portal(req.params.token); if (!p) return res.status(404).send('Link not valid');
   const { lead } = p, A = lead.agency_id, a = req.body.action, back = m => res.redirect(`/p/${req.params.token}?msg=` + encodeURIComponent(m));
   if (a === 'interested' || a === 'not_interested') {
-    db.prepare('UPDATE leads SET interest=? WHERE agency_id=? AND id=?').run(a, A, lead.id);
-    L.addActivity(A, lead.id, 'lead', 'portal', a === 'interested' ? 'Lead marked: interested' : 'Lead marked: not interested');
-    if (a === 'interested') L.addFollowup(A, lead.id, U.nowDb(), 'Lead is interested - reach out');
+    await db.prepare('UPDATE leads SET interest=? WHERE agency_id=? AND id=?').run(a, A, lead.id);
+    await L.addActivity(A, lead.id, 'lead', 'portal', a === 'interested' ? 'Lead marked: interested' : 'Lead marked: not interested');
+    if (a === 'interested') await L.addFollowup(A, lead.id, U.nowDb(), 'Lead is interested - reach out');
   } else if (a === 'request_visit') {
     const at = U.fromLocalIST(req.body.visit_at);
     if (!at || at < U.nowDb()) return back('Please choose a future date and time.');
-    db.prepare('INSERT INTO site_visits(agency_id,lead_id,visit_at) VALUES(?,?,?)').run(A, lead.id, at);
-    L.addActivity(A, lead.id, 'lead', 'portal', 'Lead requested a site visit on ' + U.showIST(at));
-    L.addFollowup(A, lead.id, U.nowDb(), 'Site visit requested - confirm with lead');
+    await db.prepare('INSERT INTO site_visits(agency_id,lead_id,visit_at) VALUES(?,?,?)').run(A, lead.id, at);
+    await L.addActivity(A, lead.id, 'lead', 'portal', 'Lead requested a site visit on ' + U.showIST(at));
+    await L.addFollowup(A, lead.id, U.nowDb(), 'Site visit requested - confirm with lead');
   } else if (a === 'stop_messages') {
-    db.prepare('UPDATE leads SET opted_out=1 WHERE agency_id=? AND id=?').run(A, lead.id);
-    L.addActivity(A, lead.id, 'lead', 'portal', 'Lead asked to stop messages');
+    await db.prepare('UPDATE leads SET opted_out=1 WHERE agency_id=? AND id=?').run(A, lead.id);
+    await L.addActivity(A, lead.id, 'lead', 'portal', 'Lead asked to stop messages');
   } else if (a === 'delete_request') {
-    db.prepare('UPDATE leads SET opted_out=1 WHERE agency_id=? AND id=?').run(A, lead.id);
-    L.addActivity(A, lead.id, 'lead', 'portal', 'DATA DELETION REQUESTED by lead - review and delete');
-    L.addFollowup(A, lead.id, U.nowDb(), 'Lead requested data deletion');
+    await db.prepare('UPDATE leads SET opted_out=1 WHERE agency_id=? AND id=?').run(A, lead.id);
+    await L.addActivity(A, lead.id, 'lead', 'portal', 'DATA DELETION REQUESTED by lead - review and delete');
+    await L.addFollowup(A, lead.id, U.nowDb(), 'Lead requested data deletion');
   } else return back('Unknown action');
-  L.rescore(A, lead.id);
+  await L.rescore(A, lead.id);
   back('Done. Thank you!');
 });
 module.exports = r;

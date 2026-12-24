@@ -1,4 +1,6 @@
 // End-to-end tests: node test/run.js
+process.env.DB_DRIVER = 'sqlite';
+process.env.DATABASE_URL = '';
 process.env.DB_FILE = require('path').join(require('os').tmpdir(), 'lp-test-' + Date.now() + '.db');
 process.env.SUPER_EMAIL = 'boss@example.com'; process.env.SUPER_PASSWORD = 'SuperSecret123';
 process.env.SUPER_TOTP_SECRET = 'JBSWY3DPEHPK3PXP';
@@ -24,7 +26,8 @@ async function signup(name, email) {
   assert.strictEqual(r.status, 302); await c.loadCsrf(); return c;
 }
 (async () => {
-  const srv = build().listen(0); base = 'http://localhost:' + srv.address().port;
+  const app = await build();
+  const srv = app.listen(0); base = 'http://localhost:' + srv.address().port;
   const A = await signup('Alpha Realty', 'a@example.com'), B = await signup('Beta Homes', 'b@example.com');
   let leadA;
   await t('signup creates trial account and lands on Today', async () => { const r = await A.get('/today'); assert(r.text.includes('Today') && r.text.includes('Trial ends')); });
