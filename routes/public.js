@@ -5,6 +5,7 @@ const { html, esc } = U;
 const { page, csrf } = require('../lib/ui');
 const S = require('../lib/session');
 const L = require('../lib/leads');
+const mailer = require('../lib/mailer');
 const rateLimit = require('../lib/rate-limit');
 const r = express.Router();
 const ip = req => req.ip || 'x';
@@ -42,7 +43,7 @@ r.post('/signup', async (req, res) => {
 // ---------- login / logout ----------
 r.get('/login', (req, res) => res.send(page('Log in', html`<div class="card"><h1>Log in</h1><form method="post">
 <label>Email</label><input name="email" type="email" required><label>Password</label><input name="password" type="password" required>
-<p><button>Log in</button> <a href="/signup">Create account</a></p></form></div>`, { msg: req.query.msg, err: true })));
+<p><button>Log in</button> <a href="/forgot-password">Forgot password?</a> &middot; <a href="/signup">Create account</a></p></form></div>`, { msg: req.query.msg, err: req.query.err !== '0' })));
 r.post('/login', async (req, res) => {
   const email = String(req.body.email || '').toLowerCase().trim();
   if (await rateLimit.limited('login' + ip(req) + email, 10, 900e3)) return res.status(429).send('Too many attempts. Wait 15 minutes.');
@@ -53,6 +54,78 @@ r.post('/login', async (req, res) => {
   await S.startSession(res, 'member', u.id); res.redirect('/today');
 });
 r.post('/logout', async (req, res) => { await S.endSession(req, res); res.redirect('/'); });
+
+// ---------- forgot / reset password ----------
+function resetBaseUrl(req) {
+  const configured = (process.env.BASE_URL || '').trim().replace(/\/+$/, '');
+  if (configured && !configured.includes('yourdomain.com')) return configured;
+  return `${req.protocol}://${req.get('host')}`;
+}
+r.get('/forgot-password', (req, res) => res.send(page('Forgot password', html`<div class="card"><h1>Reset your password</h1>
+<p class="muted">Enter your registered email address and we will send a password reset link to your Gmail.</p>
+<form method="post">
+<label>Email</label><input name="email" type="email" required maxlength="160">
+<p><button>Send reset link</button> <a href="/login">Back to log in</a></p>
+</form></div>`, { msg: req.query.msg, err: req.query.err === '1' })));
+r.post('/forgot-password', async (req, res) => {
+  const email = String(req.body.email || '').toLowerCase().trim();
+  if (await rateLimit.limited('forgot' + ip(req), 5, 900e3) || await rateLimit.limited('forgot:' + email, 3, 900e3)) {
+    return res.status(429).send('Too many attempts. Wait 15 minutes.');
+  }
+  if (!/^\S+@\S+\.\S+$/.test(email)) {
+    return res.redirect('/forgot-password?err=1&msg=' + encodeURIComponent('Please enter a valid email address.'));
+  }
+  const u = await db.prepare('SELECT id, name, email FROM users WHERE email=? AND active=1').get(email);
+  if (u) {
+    const token = U.newToken();
+    const expiresAt = U.toDb(new Date(Date.now() + 30 * 60 * 1000));
+    await db.prepare('DELETE FROM password_resets WHERE user_id=?').run(u.id);
+    await db.prepare('INSERT INTO password_resets(token_hash,user_id,expires_at) VALUES(?,?,?)').run(U.sha256(token), u.id, expiresAt);
+    const resetUrl = `${resetBaseUrl(req)}/reset-password?token=${encodeURIComponent(token)}`;
+    try {
+      await mailer.sendPasswordResetEmail({ to: u.email, name: u.name, resetUrl });
+    } catch (error) {
+      console.error('Password reset email failed:', error);
+      return res.redirect('/forgot-password?err=1&msg=' + encodeURIComponent('Could not send reset email. Check Gmail SMTP settings in .env.'));
+    }
+  }
+  res.redirect('/forgot-password?msg=' + encodeURIComponent('If that email is registered, a password reset link has been sent to your Gmail.'));
+});
+r.get('/reset-password', async (req, res) => {
+  const token = String(req.query.token || '').trim();
+  const row = token && await db.prepare('SELECT token_hash FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at>?').get(U.sha256(token), U.nowDb());
+  if (!row) {
+    return res.status(400).send(page('Reset link invalid', html`<div class="card"><h1>Reset link invalid or expired</h1><p>Please request a new password reset link.</p><p><a class="btn" href="/forgot-password">Request new link</a></p></div>`));
+  }
+  res.send(page('Set new password', html`<div class="card"><h1>Set a new password</h1>
+<form method="post">
+<input type="hidden" name="token" value="${token}">
+<label>New password (8+ characters)</label><input name="new_password" type="password" minlength="8" required>
+<label>Confirm new password</label><input name="confirm_password" type="password" minlength="8" required>
+<p><button>Update password</button></p>
+</form></div>`, { msg: req.query.msg, err: true }));
+});
+r.post('/reset-password', async (req, res) => {
+  const token = String(req.body.token || '').trim();
+  const newPassword = String(req.body.new_password || '');
+  const confirmPassword = String(req.body.confirm_password || '');
+  const row = token && await db.prepare('SELECT token_hash, user_id FROM password_resets WHERE token_hash=? AND used_at IS NULL AND expires_at>?').get(U.sha256(token), U.nowDb());
+  if (!row) {
+    return res.status(400).send(page('Reset link invalid', html`<div class="card"><h1>Reset link invalid or expired</h1><p>Please request a new password reset link.</p><p><a class="btn" href="/forgot-password">Request new link</a></p></div>`));
+  }
+  if (newPassword.length < 8) {
+    return res.redirect('/reset-password?token=' + encodeURIComponent(token) + '&msg=' + encodeURIComponent('Password must be at least 8 characters.'));
+  }
+  if (newPassword !== confirmPassword) {
+    return res.redirect('/reset-password?token=' + encodeURIComponent(token) + '&msg=' + encodeURIComponent('Passwords do not match.'));
+  }
+  await db.transaction(async tx => {
+    await tx.prepare('UPDATE users SET password_hash=? WHERE id=?').run(U.hashPassword(newPassword), row.user_id);
+    await tx.prepare('UPDATE password_resets SET used_at=? WHERE token_hash=?').run(U.nowDb(), row.token_hash);
+    await tx.prepare("DELETE FROM sessions WHERE kind='member' AND user_id=?").run(row.user_id);
+  });
+  res.redirect('/login?err=0&msg=' + encodeURIComponent('Password updated. Please log in with your new password.'));
+});
 
 // ---------- super admin login (password + optional authenticator code) ----------
 r.get('/super/login', (req, res) => res.send(page('Super Admin', html`<div class="card"><h1>Super Admin</h1><form method="post">

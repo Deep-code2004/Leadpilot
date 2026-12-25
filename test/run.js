@@ -162,5 +162,28 @@ async function signup(name, email) {
     r = await renewed.post('/login', { email: 'a@example.com', password: 'NewPassword123' });
     assert.strictEqual(r.loc, '/today');
   });
+  await t('forgot password sends reset link and updates password once', async () => {
+    const mailer = require('../lib/mailer');
+    let sentUrl = '';
+    mailer.setTestSender(async ({ to, resetUrl }) => {
+      assert.strictEqual(to, 'a@example.com');
+      sentUrl = resetUrl;
+    });
+    const anon = new Client();
+    let r = await anon.post('/forgot-password', { email: 'a@example.com' });
+    assert.strictEqual(r.status, 302);
+    assert(sentUrl.includes('/reset-password?token='));
+    const token = new URL(sentUrl).searchParams.get('token');
+    r = await anon.get('/reset-password?token=' + encodeURIComponent(token));
+    assert.strictEqual(r.status, 200);
+    r = await anon.post('/reset-password', { token, new_password: 'ResetPassword123', confirm_password: 'ResetPassword123' });
+    assert.strictEqual(r.status, 302);
+    assert(decodeURIComponent(r.loc).includes('Password updated'));
+    r = await anon.get('/reset-password?token=' + encodeURIComponent(token));
+    assert.strictEqual(r.status, 400);
+    r = await new Client().post('/login', { email: 'a@example.com', password: 'ResetPassword123' });
+    assert.strictEqual(r.loc, '/today');
+    mailer.setTestSender(null);
+  });
   console.log(`\n${pass} passed, ${fail} failed`); srv.close(); process.exit(fail ? 1 : 0);
 })();

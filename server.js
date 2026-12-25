@@ -33,6 +33,7 @@ async function build() {
     try {
       await db.prepare('DELETE FROM sessions WHERE expires_at<?').run(U.nowDb());
       await db.prepare('DELETE FROM rate_limits WHERE window_started_at<?').run(U.addDays(-1));
+      await db.prepare('DELETE FROM password_resets WHERE expires_at<?').run(U.nowDb());
     }
     catch (error) { console.error('Session cleanup failed:', error); }
   }, 3600e3).unref();
